@@ -75,14 +75,15 @@ pub fn png_size(png: &[u8]) -> Option<&[u8]> {
     png.get(16..24)
 }
 
-/// `C:\Users\me\a.png` -> `/mnt/c/Users/me/a.png`; None without a drive letter.
+/// `C:\Users\me\a.png` -> `/mnt/c/Users/me/a.png`; None unless the drive path is absolute.
 pub fn to_wsl(path: &str) -> Option<String> {
     let mut chars = path.chars();
     let (drive, colon) = (chars.next()?, chars.next()?);
     if !drive.is_ascii_alphabetic() || colon != ':' {
         return None;
     }
-    Some(format!("/mnt/{}{}", drive.to_ascii_lowercase(), chars.as_str().replace('\\', "/")))
+    let rest = chars.as_str().strip_prefix(['\\', '/'])?;
+    Some(format!("/mnt/{}/{}", drive.to_ascii_lowercase(), rest.replace('\\', "/")))
 }
 
 #[cfg(test)]
@@ -158,6 +159,10 @@ mod tests {
     #[test]
     fn wsl_paths() {
         assert_eq!(to_wsl(r"C:\Users\me\shot.png").as_deref(), Some("/mnt/c/Users/me/shot.png"));
+        assert_eq!(to_wsl("D:/a b.png").as_deref(), Some("/mnt/d/a b.png"));
+        assert_eq!(to_wsl(r"c:\").as_deref(), Some("/mnt/c/"));
+        assert_eq!(to_wsl("C:shot.png"), None);
+        assert_eq!(to_wsl("C:"), None);
         assert_eq!(to_wsl(r"\\server\share\a.png"), None);
     }
 }
