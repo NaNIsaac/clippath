@@ -17,8 +17,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::core::BOOL;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
@@ -60,6 +60,11 @@ pub fn sequence() -> u32 {
 
 pub fn has_format(format: u32) -> bool {
     unsafe { IsClipboardFormatAvailable(format) != 0 }
+}
+
+/// The window that owns what is on the clipboard.
+pub fn owner() -> HWND {
+    unsafe { GetClipboardOwner() }
 }
 
 /// The open clipboard; closed when dropped.

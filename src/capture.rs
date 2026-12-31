@@ -22,8 +22,9 @@ pub struct Captured {
 /// Saves the clipboard image as a PNG and puts the path next to it on the clipboard.
 /// Ok(None) when the clipboard holds no image or changed meanwhile.
 ///
-/// With an owner window the path is delay-rendered: the owner gets WM_RENDERFORMAT on
-/// paste and decides then, from the paste target, whether to hand it out.
+/// With an owner window the path is announced only while an app that takes one is in front,
+/// and then delay-rendered: the owner gets WM_RENDERFORMAT on paste and decides then, from
+/// the paste target, whether to hand it out.
 pub fn capture(wsl: bool, owner: HWND) -> Result<Option<Captured>, String> {
     let cf_png = win::register_format("PNG");
     let (png, dib, seq) = {
@@ -61,18 +62,35 @@ pub fn capture(wsl: bool, owner: HWND) -> Result<Option<Captured>, String> {
     if win::sequence() != seq {
         return Ok(None); // the user copied something else meanwhile
     }
-    offer(&clip, &captured, !owner.is_null(), true).map_err(|e| e.to_string())?;
+    let text = match (owner.is_null(), path_app_in_front()) {
+        (true, _) => Text::Now,
+        (false, true) => Text::Delayed,
+        (false, false) => Text::Left,
+    };
+    offer(&clip, &captured, text, true).map_err(|e| e.to_string())?;
     Ok(Some(captured))
 }
 
-/// Takes over the open clipboard: the path next to the image. `history: false` keeps a
-/// repeat of the same image out of Win+V.
-pub fn offer(clip: &Clipboard, c: &Captured, delay_text: bool, history: bool) -> io::Result<()> {
+/// What goes on the clipboard as text, next to the image.
+#[derive(Clone, Copy)]
+pub enum Text {
+    /// The path, at once.
+    Now,
+    /// Announced, and rendered by the owner window on paste.
+    Delayed,
+    /// None: an app that asks for text first would take the announcement, get nothing and
+    /// not go on to the image.
+    Left,
+}
+
+/// Takes over the open clipboard: the image, and the path beside it as `text` says.
+/// `history: false` keeps a repeat of the same image out of Win+V.
+pub fn offer(clip: &Clipboard, c: &Captured, text: Text, history: bool) -> io::Result<()> {
     clip.empty()?;
-    if delay_text {
-        clip.put_delayed(win::UNICODE_TEXT);
-    } else {
-        clip.put_text(&c.out)?;
+    match text {
+        Text::Now => clip.put_text(&c.out)?,
+        Text::Delayed => clip.put_delayed(win::UNICODE_TEXT),
+        Text::Left => {}
     }
     clip.put(win::register_format("PNG"), &c.png)?;
     if let Some(d) = &c.dib {
@@ -82,6 +100,27 @@ pub fn offer(clip: &Clipboard, c: &Captured, delay_text: bool, history: bool) ->
         clip.put(win::register_format("CanIncludeInClipboardHistory"), &[0; 4])?;
     }
     Ok(())
+}
+
+/// Offers `c` again with the path announced or left out, while the clipboard is still the
+/// owner window's: a copy made by someone else stays as it is. `rendered` offers it again
+/// even when the announcement is as wanted, to take a rendered path back.
+pub fn offer_again(owner: HWND, c: &Captured, path: bool, rendered: bool) -> io::Result<()> {
+    let due = || win::owner() == owner && (rendered || win::has_format(win::UNICODE_TEXT) != path);
+    if !due() {
+        return Ok(());
+    }
+    let clip = Clipboard::open(owner)?;
+    // opening may have waited for the app that had it, which may have copied something
+    if win::owner() != owner {
+        return Ok(());
+    }
+    offer(&clip, c, if path { Text::Delayed } else { Text::Left }, false)
+}
+
+pub fn path_app_in_front() -> bool {
+    let (class, exe) = win::foreground();
+    takes_path(&class, &exe)
 }
 
 /// The file a screenshot tool just saved for this image (Snipping Tool, Win+PrtScn), if

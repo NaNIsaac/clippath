@@ -95,6 +95,8 @@ AI terminal:
 The path is quoted, so spaces are safe. Only terminals, code editors, Notepad and
 Explorer get the path; browsers (ChatGPT, ...), messengers and Paint get just the image.
 Normal text copies are left alone.
+The path is on the clipboard only while one of those is in front, so an app that asks for
+text before an image finds the image.
 
 It is a plain path, so any command can use it:
 
