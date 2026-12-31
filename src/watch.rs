@@ -1,5 +1,6 @@
 //! The watcher: a hidden window that converts every new clipboard image, hands the
-//! path out only to apps that take one (terminals, editors), and shows a tray icon.
+//! path out only to apps that take one (terminals, editors), and shows a tray icon. The path is
+//! on the clipboard only while such an app is in front, which a foreground event hook tells.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -9,11 +10,13 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-use windows_sys::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipboardOwner};
+use windows_sys::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
+    EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     GetCursorPos, GetMessageW, GetSystemMetrics, IMAGE_ICON, KillTimer, LoadImageW, MF_GRAYED, MF_SEPARATOR,
     MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
     SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP,
@@ -21,13 +24,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::capture::{self, Captured};
-use crate::win::{self, Clipboard, wide};
+use crate::win::{self, wide};
 
 pub const CLASS: &str = "clippath";
 pub const MUTEX: &str = "clippath-watch";
 const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_SETTLE: usize = 2; // let the source app finish writing before we read
 const TIMER_RESET: usize = 3; // put the path back to delayed after a paste
+const TIMER_FRONT: usize = 4; // the clipboard was busy when the window in front changed
+const WM_FRONT: u32 = WM_APP + 2;
 const MENU_FOLDER: usize = 1;
 const MENU_QUIT: usize = 2;
 
@@ -67,6 +72,15 @@ pub fn run(wsl: bool, log_line: Box<dyn Fn(&str)>) -> Result<(), String> {
         }
         WINDOW.store(hwnd, Ordering::SeqCst);
         AddClipboardFormatListener(hwnd);
+        let front = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
         SetConsoleCtrlHandler(Some(on_console_close), 1); // no-op without a console (clippathw)
 
         let size = GetSystemMetrics(SM_CXSMICON);
@@ -90,6 +104,7 @@ pub fn run(wsl: bool, log_line: Box<dyn Fn(&str)>) -> Result<(), String> {
             DispatchMessageW(&msg);
         }
         STATE.with_borrow(|s| if let Some(s) = s { Shell_NotifyIconW(NIM_DELETE, &s.nid); });
+        UnhookWinEvent(front);
     }
     Ok(())
 }
@@ -98,6 +113,18 @@ pub fn run(wsl: bool, log_line: Box<dyn Fn(&str)>) -> Result<(), String> {
 unsafe extern "system" fn on_console_close(_event: u32) -> BOOL {
     unsafe { PostMessageW(WINDOW.load(Ordering::SeqCst), WM_CLOSE, 0, 0) };
     1
+}
+
+unsafe extern "system" fn on_foreground(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _window: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    unsafe { PostMessageW(WINDOW.load(Ordering::SeqCst), WM_FRONT, 0, 0) };
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -113,7 +140,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_RENDERFORMAT if wp as u32 == win::UNICODE_TEXT => render_path(hwnd),
             WM_TIMER if wp == TIMER_RESET => {
                 KillTimer(hwnd, TIMER_RESET);
-                reset_to_delayed(hwnd);
+                offer_again(hwnd, true);
+            }
+            WM_FRONT => offer_again(hwnd, false),
+            WM_TIMER if wp == TIMER_FRONT => {
+                KillTimer(hwnd, TIMER_FRONT);
+                offer_again(hwnd, false);
             }
             WM_TRAY if matches!(lp as u32, WM_LBUTTONUP | WM_RBUTTONUP) => menu(hwnd),
             WM_DESTROY => PostQuitMessage(0),
@@ -128,8 +160,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 fn on_clipboard(hwnd: HWND) {
-    // Text present means it is already a path (ours) or an ordinary copy: leave it alone.
-    if !win::has_format(win::DIB) || win::has_format(win::UNICODE_TEXT) {
+    // Our own offer, with or without the path, or an ordinary copy with text: leave it alone.
+    if win::owner() == hwnd || !win::has_format(win::DIB) || win::has_format(win::UNICODE_TEXT) {
         return;
     }
     let wsl = STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.wsl));
@@ -157,17 +189,17 @@ fn render_path(hwnd: HWND) {
     }
 }
 
-fn reset_to_delayed(hwnd: HWND) {
-    if unsafe { GetClipboardOwner() } != hwnd {
-        return; // someone copied something else since
-    }
-    let result = STATE.with_borrow(|s| -> Result<(), String> {
-        let Some(c) = s.as_ref().and_then(|s| s.last.as_ref()) else { return Ok(()) };
-        let clip = Clipboard::open(hwnd).map_err(|e| e.to_string())?;
-        capture::offer(&clip, c, true, false).map_err(|e| e.to_string())
+/// The path announced or not, by the window now in front; `rendered` after a paste put the path
+/// itself on the clipboard.
+fn offer_again(hwnd: HWND, rendered: bool) {
+    let front = capture::path_app_in_front();
+    let result = STATE.with_borrow(|s| match s.as_ref().and_then(|s| s.last.as_ref()) {
+        Some(c) => capture::offer_again(hwnd, c, front, rendered),
+        None => Ok(()),
     });
     if let Err(e) = result {
         log(&format!("clippath: {e}"));
+        unsafe { SetTimer(hwnd, TIMER_FRONT, 100, None) };
     }
 }
 

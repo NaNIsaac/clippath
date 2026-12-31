@@ -62,9 +62,9 @@ pub fn rgb_pixels(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let data = &buf[..info.buffer_size()];
     let rgb = match info.color_type {
         png::ColorType::Rgb => data.to_vec(),
-        png::ColorType::Rgba => data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
+        png::ColorType::Rgba => data.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(),
         png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g]).collect(),
-        png::ColorType::GrayscaleAlpha => data.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0]]).collect(),
+        png::ColorType::GrayscaleAlpha => data.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0]]).collect(),
         png::ColorType::Indexed => return None, // expanded by normalize_to_color8
     };
     Some((info.width, info.height, rgb))
@@ -132,7 +132,7 @@ mod tests {
 
     /// Same pixels as `encode_rgb`, different bytes: RGBA, maximum compression.
     fn rgba_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
-        let rgba: Vec<u8> = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        let rgba: Vec<u8> = rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
         let mut out = Vec::new();
         let mut e = png::Encoder::new(&mut out, width, height);
         e.set_color(png::ColorType::Rgba);
